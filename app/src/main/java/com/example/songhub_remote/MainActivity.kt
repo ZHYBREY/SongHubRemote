@@ -617,6 +617,35 @@ private fun readLyricsForSong(
             if (best != null) return extractLyrics(best)
         }
     }
+
+    // Secondary provider: lyrics.ovh can cover songs absent from LRCLIB.
+    if (song.artist.isNotBlank() && song.title.isNotBlank()) {
+        try {
+            val lyricsOvhUrl = HttpUrl.Builder()
+                .scheme("https")
+                .host("api.lyrics.ovh")
+                .addPathSegment("v1")
+                .addPathSegment(song.artist.trim())
+                .addPathSegment(song.title.trim())
+                .build()
+            val request = Request.Builder()
+                .url(lyricsOvhUrl)
+                .header("User-Agent", "SongHubRemote/2.4 (Android)")
+                .header("Accept", "application/json")
+                .get()
+                .build()
+            lyricsHttpClient.newCall(request).execute().use { response ->
+                if (response.isSuccessful) {
+                    val item = JSONObject(response.body?.string() ?: "{}")
+                    val lyrics = item.optString("lyrics").trim()
+                    if (lyrics.isNotBlank()) return cleanLyricsText(lyrics)
+                }
+            }
+        } catch (_: Exception) {
+            // Keep the dialog functional if this provider is temporarily unavailable.
+        }
+    }
+
     return ""
 }
 data class ScoreEntry(
