@@ -1645,6 +1645,7 @@ fun SongHubApp() {
     }
 
     var searchText by remember { mutableStateOf("") }
+    var searchByArtist by remember { mutableStateOf(false) }
     // Used only to avoid showing "No songs found" before the first local load.
     // No loading icon is displayed.
     var loading by remember { mutableStateOf(true) }
@@ -2920,25 +2921,55 @@ fun SongHubApp() {
                 }
             }
 
-            Spacer(Modifier.height(11.dp))
+            Spacer(Modifier.height(5.dp))
 
-            // SEARCH
+            // COMPACT SEARCH MODE + SEARCH FIELD
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                TextButton(
+                    onClick = { searchByArtist = false },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                ) {
+                    Text(
+                        "TITLE",
+                        color = if (!searchByArtist) Accent else Muted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                TextButton(
+                    onClick = { searchByArtist = true },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                ) {
+                    Text(
+                        "ARTIST",
+                        color = if (searchByArtist) Accent else Muted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
 
             OutlinedTextField(
                 value = searchText,
                 onValueChange = { searchText = it },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp, max = 52.dp),
                 placeholder = {
                     Text(
-                        "Search title, artist or song number...",
-                        fontSize = 13.sp,
+                        if (searchByArtist) "Search artist..." else "Search title or song number...",
+                        fontSize = 12.sp,
                         color = Muted
                     )
                 },
                 singleLine = true,
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(11.dp),
                 textStyle = LocalTextStyle.current.copy(
-                    fontSize = 15.sp,
+                    fontSize = 14.sp,
                     color = TextWhite
                 ),
                 colors = OutlinedTextFieldDefaults.colors(
@@ -2950,7 +2981,7 @@ fun SongHubApp() {
                 )
             )
 
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(4.dp))
 
             // A-Z FILTER
 
@@ -3017,6 +3048,7 @@ fun SongHubApp() {
 
             LaunchedEffect(
                 searchText,
+                searchByArtist,
                 searchIndex,
                 selectedLetter
             ) {
@@ -3033,15 +3065,23 @@ fun SongHubApp() {
                                 return@mapIndexedNotNull null
                             }
 
-                            val rank = when {
-                                term.isBlank() -> 0
-                                entry.normalizedTitle == term -> 0
-                                entry.normalizedTitle.startsWith(term) -> 1
-                                entry.normalizedTitle.contains(term) -> 3
-                                entry.normalizedArtist.startsWith(term) -> 4
-                                entry.normalizedArtist.contains(term) -> 5
-                                entry.normalizedCode.contains(term) -> 6
-                                else -> return@mapIndexedNotNull null
+                            val rank = if (searchByArtist) {
+                                when {
+                                    term.isBlank() -> 0
+                                    entry.normalizedArtist == term -> 0
+                                    entry.normalizedArtist.startsWith(term) -> 1
+                                    entry.normalizedArtist.contains(term) -> 2
+                                    else -> return@mapIndexedNotNull null
+                                }
+                            } else {
+                                when {
+                                    term.isBlank() -> 0
+                                    entry.normalizedTitle == term -> 0
+                                    entry.normalizedTitle.startsWith(term) -> 1
+                                    entry.normalizedTitle.contains(term) -> 3
+                                    entry.normalizedCode.contains(term) -> 6
+                                    else -> return@mapIndexedNotNull null
+                                }
                             }
 
                             Triple(rank, index, entry.song)
