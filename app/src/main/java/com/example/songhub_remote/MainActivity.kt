@@ -1908,8 +1908,9 @@ fun SongHubApp() {
                 message = "Online catalog unavailable: ${e.message}"
             }
         }
+    }
 
-            // DOCUMENTS FOLDER PICKER
+    // DOCUMENTS FOLDER PICKER
 
     val folderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
