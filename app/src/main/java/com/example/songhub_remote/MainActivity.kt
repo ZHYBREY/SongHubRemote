@@ -122,9 +122,6 @@ private data class LyricsIndexSnapshot(
     val entries: Map<String, String>
 )
 
-// Keep lyrics already opened in memory so reopening the same song is immediate.
-private val loadedLyricsCache = java.util.concurrent.ConcurrentHashMap<String, String>()
-
 @Volatile
 private var lyricsIndexSnapshot: LyricsIndexSnapshot? = null
 private val lyricsIndexLock = Any()
@@ -546,32 +543,111 @@ private fun readLyricsForSong(
     folderUri: String?,
     song: Song
 ): String {
-    val cacheKey = lyricsIndexKey(song.title, song.artist)
-    loadedLyricsCache[cacheKey]?.let { return it }
-
-    val startedAt = android.os.SystemClock.elapsedRealtime()
-    val downloadedLyrics = File(context.filesDir, "songs_catalog_with_lyrics.json")
-    val result = if (downloadedLyrics.exists() && downloadedLyrics.length() > 1_000_000L) {
-        try {
-            // Do not wait for a full-catalog SQLite rebuild. Stream the catalog and
-            // stop as soon as this song's lyrics are found.
-            scanDownloadedCatalogForSong(downloadedLyrics, song)
-        } catch (e: Exception) {
-            android.util.Log.e("SongHubLyrics", "Direct catalog lookup failed for ${song.code}: ${e.message}", e)
-            ""
+    fun extractLyrics(item: JSONObject): String {
+        if (item.optBoolean("instrumental", false)) return "Instrumental — no lyrics."
+        val plain = item.optString("plainLyrics").trim()
+        if (plain.isNotBlank()) return cleanLyricsText(plain)
+        val synced = item.optString("syncedLyrics").trim()
+        if (synced.isNotBlank()) {
+            val withoutTimestamps = synced.replace(Regex("\\[\\d{2}:\\d{2}(?:\\.\\d{2,3})?\\]"), "")
+            return cleanLyricsText(withoutTimestamps)
         }
-    } else {
-        findLyricsByScanning(context, folderUri, song)
+        return ""
     }
 
-    if (result.isNotBlank()) loadedLyricsCache[cacheKey] = result
-    android.util.Log.i(
-        "SongHubLyrics",
-        "Lookup finished in ${android.os.SystemClock.elapsedRealtime() - startedAt}ms; code=${song.code}; found=${result.isNotBlank()}; chars=${result.length}"
-    )
-    return result
-}
+    fun makeRequest(path: String, title: String, artist: String?): Request {
+        val builder = HttpUrl.Builder().scheme("https").host("lrclib.net")
+            .addPathSegments(path)
+            .addQueryParameter("track_name", title)
+        if (!artist.isNullOrBlank()) builder.addQueryParameter("artist_name", artist)
+        return Request.Builder().url(builder.build())
+            .header("User-Agent", "SongHubRemote/2.4 (Android)")
+            .header("Accept", "application/json").get().build()
+    }
 
+    // First attempt LRCLIB's exact track signature.
+    lyricsHttpClient.newCall(makeRequest("api/get", song.title, song.artist)).execute().use { response ->
+        if (response.isSuccessful) {
+            val item = JSONObject(response.body?.string() ?: throw Exception("No lyrics response received."))
+            return extractLyrics(item)
+        }
+        if (response.code != 404) throw Exception("LRCLIB error: HTTP ${response.code}")
+    }
+
+    val wantedTitle = normalizeSongSearchText(song.title)
+    val wantedArtist = normalizeSongSearchText(song.artist)
+
+    // Search once with artist metadata, then broaden to title-only.
+    // MIDI catalogs sometimes have blank, alias, or mismatched artist names.
+    val searches = listOf(song.artist, null).distinct()
+    for (artistQuery in searches) {
+        lyricsHttpClient.newCall(makeRequest("api/search", song.title, artistQuery)).execute().use { response ->
+            if (!response.isSuccessful) throw Exception("LRCLIB search error: HTTP ${response.code}")
+            val results = JSONArray(response.body?.string() ?: "[]")
+
+            var best: JSONObject? = null
+            var bestScore = -1
+            for (i in 0 until results.length()) {
+                val item = results.optJSONObject(i) ?: continue
+                val candidateTitle = normalizeSongSearchText(item.optString("trackName"))
+                val candidateArtist = normalizeSongSearchText(item.optString("artistName"))
+                val hasLyrics = item.optString("plainLyrics").isNotBlank() ||
+                    item.optString("syncedLyrics").isNotBlank() ||
+                    item.optBoolean("instrumental", false)
+                if (!hasLyrics || candidateTitle.isBlank() || wantedTitle.isBlank()) continue
+
+                val titleExact = candidateTitle == wantedTitle
+                val titleClose = candidateTitle.contains(wantedTitle) || wantedTitle.contains(candidateTitle)
+                val artistExact = wantedArtist.isNotBlank() && candidateArtist == wantedArtist
+                val artistClose = wantedArtist.isNotBlank() &&
+                    (candidateArtist.contains(wantedArtist) || wantedArtist.contains(candidateArtist))
+
+                // Exact title is sufficient for a title-only search. Partial title matches
+                // are accepted only when artist metadata also supports the candidate.
+                if (!titleExact && !(titleClose && (artistExact || artistClose))) continue
+
+                val score = (if (titleExact) 100 else 55) +
+                    (if (artistExact) 50 else if (artistClose) 20 else 0)
+                if (score > bestScore) {
+                    bestScore = score
+                    best = item
+                }
+            }
+
+            if (best != null) return extractLyrics(best)
+        }
+    }
+
+    // Secondary provider: lyrics.ovh can cover songs absent from LRCLIB.
+    if (song.artist.isNotBlank() && song.title.isNotBlank()) {
+        try {
+            val lyricsOvhUrl = HttpUrl.Builder()
+                .scheme("https")
+                .host("api.lyrics.ovh")
+                .addPathSegment("v1")
+                .addPathSegment(song.artist.trim())
+                .addPathSegment(song.title.trim())
+                .build()
+            val request = Request.Builder()
+                .url(lyricsOvhUrl)
+                .header("User-Agent", "SongHubRemote/2.4 (Android)")
+                .header("Accept", "application/json")
+                .get()
+                .build()
+            lyricsHttpClient.newCall(request).execute().use { response ->
+                if (response.isSuccessful) {
+                    val item = JSONObject(response.body?.string() ?: "{}")
+                    val lyrics = item.optString("lyrics").trim()
+                    if (lyrics.isNotBlank()) return cleanLyricsText(lyrics)
+                }
+            }
+        } catch (_: Exception) {
+            // Keep the dialog functional if this provider is temporarily unavailable.
+        }
+    }
+
+    return ""
+}
 data class ScoreEntry(
     val id: String,
     val code: String,
@@ -595,13 +671,6 @@ data class AppUpdateInfo(
 
 private const val CATALOG_URL =
     "https://raw.githubusercontent.com/ZHYBREY/SongHub-Catalog/main/app/src/main/assets/songs_catalog.json"
-
-private const val LYRICS_CATALOG_URL =
-    "https://github.com/ZHYBREY/SongHub-Catalog/releases/latest/download/songs_catalog_with_lyrics.1.json"
-
-private const val PREF_LYRICS_CATALOG_ETAG = "lyrics_catalog_etag"
-private const val PREF_LYRICS_CATALOG_LENGTH = "lyrics_catalog_length"
-private const val PREF_PENDING_LYRICS_CATALOG_UPDATE = "pending_lyrics_catalog_update"
 
 private const val APP_UPDATE_URL =
     "https://raw.githubusercontent.com/ZHYBREY/SongHub-Catalog/main/app_update.json"
@@ -1162,166 +1231,6 @@ private fun updateOnlineCatalog(
     }
 }
 
-// DOWNLOAD OR REFRESH THE FULL LYRICS CATALOG FROM THE LATEST CATALOG RELEASE
-
-private fun updateLyricsCatalog(context: android.content.Context) {
-    val prefs = context.getSharedPreferences("songhub_prefs", android.content.Context.MODE_PRIVATE)
-    val target = File(context.filesDir, "songs_catalog_with_lyrics.json")
-    val temp = File(context.filesDir, "songs_catalog_with_lyrics.json.tmp")
-
-    // Check the remote asset metadata first so the 66 MB file is not downloaded every launch.
-    val headRequest = Request.Builder()
-        .url(LYRICS_CATALOG_URL)
-        .header("User-Agent", "SongHub-Remote")
-        .header("Cache-Control", "no-cache")
-        .head()
-        .build()
-
-    val remoteMetadata = lyricsHttpClient.newCall(headRequest).execute().use { response ->
-        if (!response.isSuccessful) {
-            throw Exception("Lyrics catalog check failed: HTTP ${response.code}")
-        }
-        Pair(
-            response.header("ETag"),
-            response.body?.contentLength()
-                ?: response.header("Content-Length")?.toLongOrNull()
-                ?: -1L
-        )
-    }
-    val remoteEtag = remoteMetadata.first
-    val remoteLength = remoteMetadata.second
-
-    val savedEtag = prefs.getString(PREF_LYRICS_CATALOG_ETAG, null)
-    if (target.exists() && target.length() > 1_000_000L &&
-        remoteEtag != null && remoteEtag == savedEtag
-    ) {
-        return
-    }
-
-    val getRequest = Request.Builder()
-        .url(LYRICS_CATALOG_URL)
-        .header("User-Agent", "SongHub-Remote")
-        .header("Accept", "application/octet-stream")
-        .build()
-
-    try {
-        lyricsHttpClient.newCall(getRequest).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw Exception("Lyrics catalog download failed: HTTP ${response.code}")
-            }
-
-            val body = response.body
-                ?: throw Exception("Walang natanggap na lyrics catalog.")
-
-            body.byteStream().use { input ->
-                temp.outputStream().buffered().use { output ->
-                    input.copyTo(output)
-                }
-            }
-        }
-
-        if (!temp.exists() || temp.length() < 1_000_000L) {
-            throw Exception("Incomplete o invalid ang lyrics catalog download.")
-        }
-        if (remoteLength > 0L && temp.length() != remoteLength) {
-            throw Exception("Hindi kumpleto ang lyrics catalog download.")
-        }
-
-        // Validate every entry without loading the entire catalog into memory.
-        var hasValidEntry = false
-
-        temp.inputStream().buffered().use { input ->
-            JsonReader(input.reader()).use { reader ->
-                reader.isLenient = true
-                reader.beginArray()
-
-                while (reader.hasNext()) {
-                    reader.beginObject()
-
-                    var code = ""
-                    var hasLyrics = false
-
-                    while (reader.hasNext()) {
-                        when (reader.nextName()) {
-                            "code" -> {
-                                code = if (reader.peek() == JsonToken.NULL) {
-                                    reader.nextNull()
-                                    ""
-                                } else {
-                                    reader.nextString()
-                                }
-                            }
-                            "lyrics" -> {
-                                hasLyrics = true
-                                reader.skipValue()
-                            }
-                            else -> reader.skipValue()
-                        }
-                    }
-
-                    reader.endObject()
-
-                    if (code.isNotBlank() && hasLyrics) {
-                        hasValidEntry = true
-                    }
-                }
-
-                reader.endArray()
-            }
-        }
-
-        if (!hasValidEntry) {
-            throw Exception("Invalid lyrics catalog structure.")
-        }
-
-        if (!temp.renameTo(target)) {
-            temp.copyTo(target, overwrite = true)
-            temp.delete()
-        }
-
-        prefs.edit().apply {
-            if (remoteEtag != null) putString(PREF_LYRICS_CATALOG_ETAG, remoteEtag)
-            if (remoteLength > 0L) putLong(PREF_LYRICS_CATALOG_LENGTH, remoteLength)
-        }.apply()
-    } catch (e: Exception) {
-        temp.delete()
-        throw e
-    }
-}
-
-// CHECK WHETHER THE GITHUB LYRICS FILE IS NEWER THAN THE DOWNLOADED COPY
-
-private fun hasLyricsCatalogUpdate(context: android.content.Context): Boolean {
-    val prefs = context.getSharedPreferences("songhub_prefs", android.content.Context.MODE_PRIVATE)
-    val target = File(context.filesDir, "songs_catalog_with_lyrics.json")
-    if (!target.exists() || target.length() < 1_000_000L) return true
-
-    val request = Request.Builder()
-        .url("$LYRICS_CATALOG_URL?t=${System.currentTimeMillis()}")
-        .header("User-Agent", "SongHub-Remote")
-        .header("Cache-Control", "no-cache, no-store")
-        .head()
-        .build()
-
-    val metadata = lyricsHttpClient.newCall(request).execute().use { response ->
-        if (!response.isSuccessful) throw Exception("Lyrics catalog check failed: HTTP ${response.code}")
-        Pair(
-            response.header("ETag"),
-            response.body?.contentLength()
-                ?: response.header("Content-Length")?.toLongOrNull()
-                ?: -1L
-        )
-    }
-
-    val savedEtag = prefs.getString(PREF_LYRICS_CATALOG_ETAG, null)
-    val savedLength = prefs.getLong(PREF_LYRICS_CATALOG_LENGTH, -1L)
-    return when {
-        metadata.first != null -> metadata.first != savedEtag
-        metadata.second > 0L -> metadata.second != savedLength && metadata.second != target.length()
-        else -> false
-    }
-}
-
 // DOCUMENTS / SONGHUB FOLDER
 
 private fun getCatalogDirectory(
@@ -1608,12 +1517,6 @@ fun SongHubApp() {
     var lyricsPreviewSong by remember { mutableStateOf<Song?>(null) }
     var lyricsPreviewText by remember { mutableStateOf("") }
     var lyricsLoading by remember { mutableStateOf(false) }
-    var updatingLyricsCatalog by remember { mutableStateOf(false) }
-    var lyricsCatalogUpdateMessage by remember { mutableStateOf("") }
-    var pendingLyricsCatalogUpdate by remember {
-        mutableStateOf(prefs.getBoolean(PREF_PENDING_LYRICS_CATALOG_UPDATE, false))
-    }
-
     var folderUri by remember {
         mutableStateOf(prefs.getString("catalog_folder", null))
     }
@@ -2016,40 +1919,6 @@ fun SongHubApp() {
         }
     }
 
-    // MANUAL LYRICS CATALOG REFRESH
-    fun refreshLyricsCatalog() {
-        scope.launch {
-            updatingLyricsCatalog = true
-            lyricsCatalogUpdateMessage = "Checking GitHub for lyrics updates..."
-            try {
-                withContext(Dispatchers.IO) {
-                    updateLyricsCatalog(context)
-                }
-                val savedCatalog = File(context.filesDir, "songs_catalog_with_lyrics.json")
-                // Rebuild the local search database off the UI thread after a catalog refresh.
-                scope.launch(Dispatchers.IO) {
-                    if (savedCatalog.exists() && savedCatalog.length() > 1_000_000L) {
-                        try {
-                            LyricsDatabaseHelper(context).use { it.prepareIndex(savedCatalog) }
-                        } catch (_: Exception) {
-                        }
-                    }
-                }
-                pendingLyricsCatalogUpdate = false
-                prefs.edit().putBoolean(PREF_PENDING_LYRICS_CATALOG_UPDATE, false).apply()
-                lyricsCatalogUpdateMessage = if (savedCatalog.exists()) {
-                    "Lyrics catalog updated / already up to date."
-                } else {
-                    "Lyrics catalog is available in the app."
-                }
-            } catch (e: Exception) {
-                lyricsCatalogUpdateMessage = "Lyrics update failed: ${e.message}"
-            } finally {
-                updatingLyricsCatalog = false
-            }
-        }
-    }
-
     // AUTOMATIC UPDATE ON APP START
 
     LaunchedEffect(Unit) {
@@ -2121,18 +1990,6 @@ fun SongHubApp() {
             } else {
                 message = "Online catalog unavailable: ${e.message}"
             }
-        }
-
-        // Check the GitHub lyrics file version without downloading it automatically.
-        // Keep NEW visible until the user taps the LYRICS update button.
-        try {
-            val hasUpdate = withContext(Dispatchers.IO) {
-                hasLyricsCatalogUpdate(context)
-            }
-            pendingLyricsCatalogUpdate = hasUpdate
-            prefs.edit().putBoolean(PREF_PENDING_LYRICS_CATALOG_UPDATE, hasUpdate).apply()
-        } catch (_: Exception) {
-            // Preserve the last known indicator when GitHub is unavailable.
         }
     }
 
@@ -2636,7 +2493,7 @@ fun SongHubApp() {
                         when {
                             lyricsLoading -> "Loading lyrics..."
                             lyricsPreviewText.isNotBlank() -> lyricsPreviewText
-                            else -> "Walang lyrics file o walang naka-save na lyrics para sa kantang ito."
+                            else -> "Walang lyrics na nakita online para sa kantang ito."
                         },
                         modifier = Modifier.fillMaxWidth(),
                         color = Color(0xFFE0E7FF),
@@ -2765,7 +2622,7 @@ fun SongHubApp() {
                         fontSize = 27.sp
                     )
 
-                    if (pendingAppVersionCode > 0 || pendingShareQrVersion > 0 || pendingNewSongCount > 0 || pendingLyricsCatalogUpdate) {
+                    if (pendingAppVersionCode > 0 || pendingShareQrVersion > 0 || pendingNewSongCount > 0) {
                         Box(
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
@@ -3407,45 +3264,6 @@ fun SongHubApp() {
                             }
                         }
 
-                        Button(
-                            onClick = { refreshLyricsCatalog() },
-                            enabled = !updatingLyricsCatalog,
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color(0xFF9168F5),
-                                contentColor = Color.White
-                            )
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center
-                            ) {
-                                Text(
-                                    if (updatingLyricsCatalog) "UPDATING..." else "LYRICS",
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 12.sp
-                                )
-                                if (!updatingLyricsCatalog && pendingLyricsCatalogUpdate) {
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        "NEW",
-                                        color = Color(0xFFFF667A),
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Black
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    if (lyricsCatalogUpdateMessage.isNotBlank()) {
-                        Text(
-                            lyricsCatalogUpdateMessage,
-                            color = if (lyricsCatalogUpdateMessage.contains("updated", ignoreCase = true) ||
-                                lyricsCatalogUpdateMessage.contains("up to date", ignoreCase = true)) Accent else Muted,
-                            fontSize = 11.sp
-                        )
                     }
 
                     if (pendingNewSongCount > 0) {
@@ -3813,28 +3631,20 @@ fun SongHubApp() {
                             selectedSong = null
                             showLyricsDialog = true
 
-                            // Show previously opened lyrics immediately on return.
-                            val cachedLyrics = loadedLyricsCache[
-                                lyricsIndexKey(song.title, song.artist)
-                            ]
-                            if (!cachedLyrics.isNullOrBlank()) {
-                                lyricsPreviewText = cachedLyrics
-                                lyricsLoading = false
-                            } else {
-                                lyricsPreviewText = ""
-                                lyricsLoading = true
-                                scope.launch {
-                                    try {
-                                        val loaded = withContext(Dispatchers.IO) {
-                                            readLyricsForSong(context, folderUri, song)
-                                        }
-                                        lyricsPreviewText = loaded
-                                    } catch (e: Exception) {
-                                        if (e is kotlinx.coroutines.CancellationException) throw e
-                                        lyricsPreviewText = "Hindi ma-load ang lyrics. Pakisubukang buksan ulit."
-                                    } finally {
-                                        lyricsLoading = false
+                            // Online-only fetch on each opening; no offline lyrics cache.
+                            lyricsPreviewText = ""
+                            lyricsLoading = true
+                            scope.launch {
+                                try {
+                                    val loaded = withContext(Dispatchers.IO) {
+                                        readLyricsForSong(context, folderUri, song)
                                     }
+                                    lyricsPreviewText = loaded
+                                } catch (e: Exception) {
+                                    if (e is kotlinx.coroutines.CancellationException) throw e
+                                    lyricsPreviewText = "Hindi ma-load ang online lyrics. Check internet at try ulit."
+                                } finally {
+                                    lyricsLoading = false
                                 }
                             }
                         },
