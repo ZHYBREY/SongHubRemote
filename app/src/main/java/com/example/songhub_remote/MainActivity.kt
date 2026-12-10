@@ -555,18 +555,17 @@ private fun readLyricsForSong(
         return ""
     }
 
-    fun makeRequest(path: String, title: String, artist: String): Request {
-        val url = HttpUrl.Builder().scheme("https").host("lrclib.net")
+    fun makeRequest(path: String, title: String, artist: String?): Request {
+        val builder = HttpUrl.Builder().scheme("https").host("lrclib.net")
             .addPathSegments(path)
             .addQueryParameter("track_name", title)
-            .addQueryParameter("artist_name", artist)
-            .build()
-        return Request.Builder().url(url)
+        if (!artist.isNullOrBlank()) builder.addQueryParameter("artist_name", artist)
+        return Request.Builder().url(builder.build())
             .header("User-Agent", "SongHubRemote/2.4 (Android)")
             .header("Accept", "application/json").get().build()
     }
 
-    // First try LRCLIB's exact track signature.
+    // First attempt LRCLIB's exact track signature.
     lyricsHttpClient.newCall(makeRequest("api/get", song.title, song.artist)).execute().use { response ->
         if (response.isSuccessful) {
             val item = JSONObject(response.body?.string() ?: throw Exception("No lyrics response received."))
@@ -575,40 +574,50 @@ private fun readLyricsForSong(
         if (response.code != 404) throw Exception("LRCLIB error: HTTP ${response.code}")
     }
 
-    // If exact matching misses (often because MIDI metadata differs), search by title and artist.
-    lyricsHttpClient.newCall(makeRequest("api/search", song.title, song.artist)).execute().use { response ->
-        if (!response.isSuccessful) throw Exception("LRCLIB search error: HTTP ${response.code}")
-        val results = JSONArray(response.body?.string() ?: "[]")
-        val wantedTitle = normalizeSongSearchText(song.title)
-        val wantedArtist = normalizeSongSearchText(song.artist)
+    val wantedTitle = normalizeSongSearchText(song.title)
+    val wantedArtist = normalizeSongSearchText(song.artist)
 
-        var best: JSONObject? = null
-        var bestScore = 0
-        for (i in 0 until results.length()) {
-            val item = results.optJSONObject(i) ?: continue
-            val candidateTitle = normalizeSongSearchText(item.optString("trackName"))
-            val candidateArtist = normalizeSongSearchText(item.optString("artistName"))
-            val hasLyrics = item.optString("plainLyrics").isNotBlank() ||
-                item.optString("syncedLyrics").isNotBlank() ||
-                item.optBoolean("instrumental", false)
-            if (!hasLyrics || candidateTitle.isBlank()) continue
+    // Search once with artist metadata, then broaden to title-only.
+    // MIDI catalogs sometimes have blank, alias, or mismatched artist names.
+    val searches = listOf(song.artist, null).distinct()
+    for (artistQuery in searches) {
+        lyricsHttpClient.newCall(makeRequest("api/search", song.title, artistQuery)).execute().use { response ->
+            if (!response.isSuccessful) throw Exception("LRCLIB search error: HTTP ${response.code}")
+            val results = JSONArray(response.body?.string() ?: "[]")
 
-            var score = 0
-            if (candidateTitle == wantedTitle) score += 100
-            else if (candidateTitle.contains(wantedTitle) || wantedTitle.contains(candidateTitle)) score += 55
-            if (candidateArtist == wantedArtist) score += 50
-            else if (candidateArtist.contains(wantedArtist) || wantedArtist.contains(candidateArtist)) score += 20
+            var best: JSONObject? = null
+            var bestScore = -1
+            for (i in 0 until results.length()) {
+                val item = results.optJSONObject(i) ?: continue
+                val candidateTitle = normalizeSongSearchText(item.optString("trackName"))
+                val candidateArtist = normalizeSongSearchText(item.optString("artistName"))
+                val hasLyrics = item.optString("plainLyrics").isNotBlank() ||
+                    item.optString("syncedLyrics").isNotBlank() ||
+                    item.optBoolean("instrumental", false)
+                if (!hasLyrics || candidateTitle.isBlank() || wantedTitle.isBlank()) continue
 
-            if (score > bestScore) {
-                bestScore = score
-                best = item
+                val titleExact = candidateTitle == wantedTitle
+                val titleClose = candidateTitle.contains(wantedTitle) || wantedTitle.contains(candidateTitle)
+                val artistExact = wantedArtist.isNotBlank() && candidateArtist == wantedArtist
+                val artistClose = wantedArtist.isNotBlank() &&
+                    (candidateArtist.contains(wantedArtist) || wantedArtist.contains(candidateArtist))
+
+                // Exact title is sufficient for a title-only search. Partial title matches
+                // are accepted only when artist metadata also supports the candidate.
+                if (!titleExact && !(titleClose && (artistExact || artistClose))) continue
+
+                val score = (if (titleExact) 100 else 55) +
+                    (if (artistExact) 50 else if (artistClose) 20 else 0)
+                if (score > bestScore) {
+                    bestScore = score
+                    best = item
+                }
             }
-        }
 
-        // Only return a likely title match, avoiding lyrics for unrelated songs.
-        if (bestScore < 55 || best == null) return ""
-        return extractLyrics(best)
+            if (best != null) return extractLyrics(best)
+        }
     }
+    return ""
 }
 data class ScoreEntry(
     val id: String,
